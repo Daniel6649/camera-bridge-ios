@@ -248,6 +248,9 @@ struct ContentView: View {
             Button("Bildschirm abdunkeln") { sleepScreen() }
                 .buttonStyle(BridgeButtonStyle(primary: false)).disabled(!model.running)
             hint("Antippen weckt den Bildschirm. Die Seitentaste unterbricht die Kamera.")
+            #if CAMERA_BRIDGE_PC_SETUP
+            PCSetupButton().buttonStyle(BridgeButtonStyle(primary: false))
+            #endif
         }
     }
     private func header(compact: Bool) -> some View {
@@ -262,7 +265,7 @@ struct ContentView: View {
                 }
             }
             Spacer()
-            Text("0.5.5").font(.caption2)
+            Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "").font(.caption2)
                 .foregroundColor(BridgeBrand.secondary)
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(BridgeBrand.line))

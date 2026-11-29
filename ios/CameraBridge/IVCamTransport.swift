@@ -29,6 +29,9 @@ enum BridgeConnection: String, CaseIterable, Identifiable, Sendable {
 }
 
 final class IVCamTransport: @unchecked Sendable {
+    #if CAMERA_BRIDGE_PC_SETUP
+    static let desktopReady = Notification.Name("CameraBridge.DesktopReady")
+    #endif
     var onStatus: (@Sendable (String) -> Void)?
     var onControl: (@Sendable (UInt32, UInt32) -> Void)?
     var onBridgeControl: (@Sendable (BridgeRequest) -> Void)?
@@ -292,6 +295,11 @@ final class IVCamTransport: @unchecked Sendable {
                     } catch { self.fail("Ungültiger Camera-Bridge-Befehl."); return }
                 } else if command == 0x10 {
                     guard value > 0, value <= 65535 else { self.fail("Invalid negotiated media port."); return }
+                    #if CAMERA_BRIDGE_PC_SETUP
+                    if self.receiveBuffer.dropFirst(76).prefix(4).elementsEqual("CBPC".utf8) {
+                        NotificationCenter.default.post(name: Self.desktopReady, object: nil)
+                    }
+                    #endif
                     // The stream reuses this socket; advertised port is for a later connection.
                 } else if command == 0x11, let settings = self.settings {
                     var reply = Data()

@@ -11,6 +11,12 @@ struct CameraBridgeApp: App {
     }
 
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            #if CAMERA_BRIDGE_PC_SETUP
+            PCSetupRoot(content: ContentView())
+            #else
+            ContentView()
+            #endif
+        }
     }
 }
