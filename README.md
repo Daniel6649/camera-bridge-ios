@@ -2,7 +2,18 @@
 
 Eigenständig geschriebener Swift-Client auf Basis der statischen Analyse von iVCam iOS 7.2.0 und Desktop 7.4.2. Das Projekt enthält keine Original-App-Binaries und keine Kaufmanipulationen.
 
+## WLAN ab Version 0.7.0
+
+1. PC und iPhone mit demselben vertrauenswürdigen lokalen Netz verbinden. Der PC kann auch per Ethernet angeschlossen sein. Video und Steuerbefehle werden ohne Verschlüsselung oder Kopplung übertragen.
+2. Im Windows-Empfänger **iPhone WLAN** wählen und bei Bedarf **Verbinden** anklicken. Den Netzwerkzugriff für das private Netzwerk zulassen.
+3. Auf dem iPhone **Verbindung → WLAN** wählen, die PC-IP leer lassen und **PC suchen und verbinden** antippen. Den Zugriff auf das lokale Netzwerk erlauben.
+4. Bei mehreren PCs oder erfolgloser Suche **WLAN trennen**, die am PC angezeigte IPv4-Adresse ohne Port eingeben und **Mit PC verbinden** wählen.
+
+Die App verwendet Bonjour über `_camerabridge._tcp` und TCP-Port 5895. Geräteisolation im Gastnetz kann auch die direkte Verbindung verhindern. Eine unterbrochene Verbindung wird zum ausgewählten PC erneut aufgebaut. Nach einem Kamerastopp, App-Neustart oder Wechsel in den Hintergrund ist ein neuer Tipp zum Senden erforderlich. Der Modus und die zuletzt verwendete Adresse bleiben gespeichert.
+
 ## Stand
+
+Im Windows-Empfänger lassen sich Kamerazoom und Licht unter **Kamera** sowie die H.264-Zielbitrate unter **Ausgabe** steuern. Dazu Camera Bridge auf dem iPhone öffnen und per USB oder WLAN verbinden. Der iPhone-Client meldet die tatsächlich angewendeten Werte zurück. Das Licht setzt eine Kamera mit verfügbarer LED voraus. Eine Änderung der Zielbitrate allein läuft bei unveränderter Auflösung und Bildrate ohne Neustart des Streams.
 
 Version 0.4.0 ergänzt konfigurierbare Videoeinstellungen auf dem iPhone: 480p, 720p, 1080p und 4K sowie 15/24/25/30/50/60/90/120 FPS werden nur angeboten, wenn die gewählte Kamera die jeweilige Kombination unterstützt. Die H.264-Zielbitrate ist in Schritten von 0,5 Mbit/s zwischen 0,5 und 50 Mbit/s einstellbar. Es handelt sich um eine durchschnittliche Zielbitrate, keine konstante oder harte Obergrenze ([Apple VideoToolbox](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_averagebitrate)).
 
@@ -14,7 +25,7 @@ Version 0.3.1 startet mit USB als voreingestellter Verbindung. Das iPhone lausch
 
 Für USB: iPhone per Datenkabel anschließen, entsperren, diesem Computer vertrauen und den iVCam-Desktop öffnen. Die App im Vordergrund lassen. Eine PC-Adresse ist nicht nötig. Der vorhandene Apple-USB-Dienst hat am Entwicklungs-PC bereits ein USB-Gerät erkannt. Die tatsächliche Bildübertragung der neuen App über USB ist noch nicht bestätigt.
 
-Implementiert sind Kamera-Vorschau, H.264-Encoding, USB-Verbindung, manuelle WLAN-Adresse, Bonjour-Suche und der rekonstruierte TCP-Verbindungsablauf. Für WLAN die Kamera stoppen, WLAN wählen und neu starten. Unterstützte Auflösungen und Bildraten hängen vom iPhone ab.
+Die Auswahl zwischen USB und WLAN ist auch bei laufender Vorschau möglich. Unterstützte Auflösungen und Bildraten hängen vom iPhone ab.
 
 Der GitHub-Build für Version 0.3.1 ist erfolgreich: Xcode 16.4 kompiliert die App für ARM64/iOS 15+, die Protokoll-Referenzprüfungen einschließlich USB-Framing, fragmentierter Pakete und vollständiger AVCC-Bildblöcke bestehen, und eine unsignierte IPA wird erzeugt. [Bestätigter Build](https://github.com/Daniel6649/camera-bridge-ios/actions/runs/38269293272).
 
@@ -32,7 +43,7 @@ Ohne eigenen Mac: Die Anleitung `CLOUD-BUILD.md` beschreibt den vorbereiteten Gi
 2. `ios/CameraBridge.xcodeproj` in Xcode öffnen.
 3. Unter **Signing & Capabilities** dein Team und eine eigene Bundle-ID auswählen.
 4. Ein echtes iPhone als Ziel auswählen und **Run** drücken.
-5. Kamera zunächst lokal testen. Danach die lokale IP-Adresse des Windows-PCs eingeben und mit dem dort laufenden iVCam-Client testen. Der Desktop-Empfänger darf dabei nicht bereits mit einer anderen Kamera verbunden sein.
+5. Kamera zunächst lokal testen. Danach mit dem Windows-Empfänger für Camera Bridge wie oben beschrieben verbinden. Der Desktop-Empfänger darf dabei nicht bereits mit einer anderen Kamera verbunden sein.
 
 Die Cloud erzeugt eine unsignierte IPA; diese kann unter Windows mit Sideloadly für dein iPhone signiert werden. Alternativ übernimmt `ios/scripts/build-export.sh` einen regulären signierten Export auf dem Mac. `BUILD.md` erklärt die Schritte.
 

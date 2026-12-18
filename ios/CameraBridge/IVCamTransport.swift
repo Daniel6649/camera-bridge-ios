@@ -18,6 +18,7 @@ struct BridgeRequest: Decodable, Sendable {
     let fps: Int?
     let bitrate: Int?
     let zoom: Double?
+    let torch: Bool?
 }
 
 /// Independent implementation from static evidence. Device interoperability is
@@ -41,16 +42,20 @@ final class IVCamTransport: @unchecked Sendable {
     private var browser: NWBrowser?
     private var listener: NWListener?
     private let usbPort: NWEndpoint.Port
-    private var usbSessionWanted = false
-    private var usbRetry: DispatchWorkItem?
-    private var usbRetryAttempt = 0
+    // Retain the requested destination across retries and camera reconfiguration.
+    // A selected Bonjour service stays pinned for this session.
+    private var wifiEndpoint: NWEndpoint?
+    private var discoverySelection: DispatchWorkItem?
+    private var retry: DispatchWorkItem?
+    private var retryAttempt = 0
+    private var desktopGreeted = false
     private var mode = BridgeConnection.wifi
     private var usbDecoder = USBFrameDecoder()
     private struct Settings: Sendable {
         let width: UInt32
         let height: UInt32
         let fps: UInt32
-        let bitrate: UInt32
+        var bitrate: UInt32
         let name: String
     }
     private var settings: Settings?
@@ -69,58 +74,110 @@ final class IVCamTransport: @unchecked Sendable {
     // A configurable loopback port lets regression checks use an isolated port.
     init(usbPort: NWEndpoint.Port = 5895) { self.usbPort = usbPort }
 
+    static func isValidPCAddress(_ host: String) -> Bool {
+        guard let address = IPv4Address(host), let first = address.rawValue.first else { return false }
+        return first > 0 && first != 127 && first < 224
+    }
+
     func connect(host: String, mode: BridgeConnection = .wifi, port: UInt16 = 5895, width: UInt32, height: UInt32,
-                 fps: UInt32, bitrate: UInt32, name: String, bridgeState: Data? = nil) {
+                 fps: UInt32, bitrate: UInt32, name: String, bridgeState: Data? = nil,
+                 preservingDestination: Bool = false) {
         queue.async { [self] in
-            close()
+            let addressText = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            close(preservingDestination: preservingDestination && mode == .wifi && addressText.isEmpty)
             generation &+= 1
-            let current = generation
-            guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
-                onStatus?("Die PC-Portnummer ist ungültig.")
-                return
-            }
             self.mode = mode
-            usbSessionWanted = mode == .usb
+            if mode == .wifi && !addressText.isEmpty {
+                #if os(macOS)
+                let loopback = addressText == "127.0.0.1" // macOS loopback checks
+                #else
+                let loopback = false
+                #endif
+                guard Self.isValidPCAddress(addressText) || loopback, let address = IPv4Address(addressText),
+                      port != 0, let endpointPort = NWEndpoint.Port(rawValue: port) else {
+                    onStatus?("Bitte die IPv4-Adresse aus dem Windows-Empfänger ohne Port eingeben.")
+                    return
+                }
+                wifiEndpoint = .hostPort(host: .ipv4(address), port: endpointPort)
+            }
             settings = Settings(width: width, height: height, fps: fps, bitrate: bitrate, name: name)
             self.bridgeState = bridgeState
-            if mode == .usb {
-                listenUSB(generation: current)
-            } else if host.isEmpty {
-                discover(generation: current)
-            } else {
-                open(endpoint: .hostPort(host: NWEndpoint.Host(host), port: endpointPort), generation: current)
-            }
+            beginConnection()
         }
     }
 
+    private func beginConnection() {
+        guard settings != nil else { return }
+        if mode == .usb {
+            listenUSB(generation: generation)
+        } else if let wifiEndpoint {
+            open(endpoint: wifiEndpoint, generation: generation)
+        } else {
+            discover(generation: generation)
+        }
+    }
+
+    private static func wifiParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        tcp.keepaliveInterval = 2
+        tcp.keepaliveCount = 3
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        #if os(iOS)
+        parameters.requiredInterfaceType = .wifi
+        #endif
+        return parameters
+    }
+
     private func discover(generation current: UInt64) {
-        let search = NWBrowser(for: .bonjour(type: "_e2esoft_ivcam._tcp", domain: nil), using: .tcp)
+        let search = NWBrowser(for: .bonjour(type: "_camerabridge._tcp", domain: nil),
+                               using: Self.wifiParameters())
         browser = search
-        search.stateUpdateHandler = { [weak self] state in
-            guard let self, self.generation == current else { return }
+        search.stateUpdateHandler = { [weak self, weak search] state in
+            guard let self, self.generation == current, let search, self.browser === search else { return }
             switch state {
             case .failed(let error): self.fail("PC-Suche fehlgeschlagen: \(error.localizedDescription)")
             case .waiting(let error): self.onStatus?("PC-Suche wartet: \(error.localizedDescription). Bitte lokalen Netzwerkzugriff erlauben.")
             default: break
             }
         }
-        search.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self, self.generation == current, self.connection == nil,
-                  let result = results.sorted(by: { String(describing: $0.endpoint) < String(describing: $1.endpoint) }).first else { return }
-            search.cancel()
-            self.browser = nil
-            self.open(endpoint: result.endpoint, generation: current)
+        search.browseResultsChangedHandler = { [weak self, weak search] results, _ in
+            guard let self, self.generation == current, let search, self.browser === search else { return }
+            self.discoverySelection?.cancel()
+            guard results.count == 1, let endpoint = results.first?.endpoint else {
+                if results.count > 1 {
+                    self.browser = nil
+                    search.cancel()
+                }
+                self.onStatus?(results.isEmpty ? "Suche Camera Bridge im WLAN …" :
+                    "Mehrere PCs gefunden. WLAN trennen und die IPv4-Adresse des gewünschten PCs eingeben.")
+                return
+            }
+            // Give other receivers time to answer before choosing a single result.
+            let select = DispatchWorkItem { [weak self, weak search] in
+                guard let self, self.generation == current, let search, self.browser === search,
+                      search.browseResults.count == 1, search.browseResults.first?.endpoint == endpoint else { return }
+                self.browser = nil
+                search.cancel()
+                self.wifiEndpoint = endpoint
+                self.open(endpoint: endpoint, generation: current)
+            }
+            self.discoverySelection = select
+            self.queue.asyncAfter(deadline: .now() + 1, execute: select)
         }
         search.start(queue: queue)
-        onStatus?("Suche iVCam auf dem PC im lokalen Netz …")
-        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard let self, self.generation == current, self.connection == nil else { return }
-            self.onStatus?("Kein PC gefunden. iVCam öffnen, Netzwerkzugriff erlauben oder die PC-Adresse eintragen und erneut starten.")
+        onStatus?("Suche Camera Bridge im WLAN …")
+        queue.asyncAfter(deadline: .now() + 10) { [weak self, weak search] in
+            guard let self, self.generation == current, let search, self.browser === search,
+                  search.browseResults.isEmpty else { return }
+            self.onStatus?("Kein PC gefunden. Am PC „iPhone WLAN“ wählen, lokalen Netzwerkzugriff erlauben oder mit PC-IP verbinden.")
         }
     }
 
     private func listenUSB(generation current: UInt64) {
-        guard generation == current, usbSessionWanted, settings != nil else { return }
+        guard generation == current, mode == .usb, settings != nil else { return }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: usbPort)
@@ -144,8 +201,20 @@ final class IVCamTransport: @unchecked Sendable {
     }
 
     private func open(endpoint: NWEndpoint, generation current: UInt64) {
-        activate(NWConnection(to: endpoint, using: .tcp), generation: current)
-        onStatus?("Verbinde mit \(endpoint) …")
+        activate(NWConnection(to: endpoint, using: Self.wifiParameters()), generation: current)
+        onStatus?("WLAN: Verbinde mit \(wifiDestination) …")
+        queue.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.generation == current, !self.ready else { return }
+            self.fail("PC antwortet nicht. WLAN, lokalen Netzwerkzugriff und Windows-Firewall prüfen")
+        }
+    }
+
+    private var wifiDestination: String {
+        switch wifiEndpoint {
+        case .service(let name, _, _, _): return name
+        case .hostPort(let host, _): return String(describing: host)
+        default: return "PC"
+        }
     }
 
     private func activate(_ socket: NWConnection, generation current: UInt64) {
@@ -167,7 +236,9 @@ final class IVCamTransport: @unchecked Sendable {
                 }
                 self.receiveControl(socket, generation: current)
             case .failed(let error): self.fail(error.localizedDescription)
-            case .waiting(let error): self.onStatus?("Verbindung wartet: \(error.localizedDescription)")
+            case .waiting(let error):
+                if self.mode == .wifi && self.ready { self.fail(error.localizedDescription); return }
+                self.onStatus?("Verbindung wartet: \(error.localizedDescription)")
             default: break
             }
         }
@@ -190,15 +261,25 @@ final class IVCamTransport: @unchecked Sendable {
             guard let self, self.generation == current else { return }
             if let error { self.fail(error.localizedDescription); return }
             self.ready = true
-            self.usbRetryAttempt = 0
+            self.retryAttempt = 0
             if let state = self.bridgeState {
                 self.enqueue(Self.packet(type: 0x10, timestamp: 0x00010003, payload: state), socket: socket)
             }
-            self.onStatus?("\(self.mode.rawValue): Videodaten werden gesendet. Bitte das Bild im iVCam-Desktopfenster prüfen.")
+            self.onStatus?(self.mode == .wifi ? "WLAN: Video wird an \(self.wifiDestination) gesendet." :
+                "USB: Videodaten werden gesendet. Bitte das Bild am PC prüfen.")
         }
     }
 
-    func disconnect() { queue.async { [self] in close(); generation &+= 1 } }
+    func disconnect(preservingDestination: Bool = false) {
+        queue.async { [self] in
+            close(preservingDestination: preservingDestination)
+            generation &+= 1
+        }
+    }
+
+    func updateBitrate(_ bitrate: UInt32) {
+        queue.async { [self] in settings?.bitrate = bitrate }
+    }
 
     func send(sps: Data, pps: Data, nals: [Data], keyframe: Bool, seconds: Double, cameraStatus: [UInt32]) {
         queue.async { [self] in
@@ -269,6 +350,9 @@ final class IVCamTransport: @unchecked Sendable {
                     self.fail("Unexpected desktop control header."); return
                 }
                 let command = self.receiveBuffer.readLE(at: 4)
+                if self.mode == .wifi && !self.desktopGreeted && command != 0x10 {
+                    self.fail("Kein Camera-Bridge-Empfänger erkannt"); return
+                }
                 if command == 0x30 && self.receiveBuffer.count < 12 { break }
                 let length: Int
                 switch command {
@@ -295,8 +379,13 @@ final class IVCamTransport: @unchecked Sendable {
                     } catch { self.fail("Ungültiger Camera-Bridge-Befehl."); return }
                 } else if command == 0x10 {
                     guard value > 0, value <= 65535 else { self.fail("Invalid negotiated media port."); return }
+                    let isReceiver = self.receiveBuffer.dropFirst(76).prefix(4).elementsEqual("CBPC".utf8)
+                    if self.mode == .wifi && !isReceiver {
+                        self.fail("Bitte den aktuellen Camera-Bridge-Empfänger am PC starten"); return
+                    }
+                    self.desktopGreeted = true
                     #if CAMERA_BRIDGE_PC_SETUP
-                    if self.receiveBuffer.dropFirst(76).prefix(4).elementsEqual("CBPC".utf8) {
+                    if isReceiver {
                         NotificationCenter.default.post(name: Self.desktopReady, object: nil)
                     }
                     #endif
@@ -318,42 +407,38 @@ final class IVCamTransport: @unchecked Sendable {
                 self.receiveBuffer.removeFirst(length)
             }
             if let error { self.fail(error.localizedDescription); return }
-            if ended { self.fail("Desktop closed the connection."); return }
+            if ended { self.fail("Verbindung vom PC beendet"); return }
             self.receiveControl(socket, generation: current)
         }
     }
 
     private func fail(_ message: String) {
-        // Listening can fail before a desktop has ever connected (for example,
-        // when the loopback port is temporarily occupied). Session intent, not
-        // the existence of either Network object, determines whether to recover.
-        let retryUSB = mode == .usb && usbSessionWanted && settings != nil
-        close(resetSession: !retryUSB)
+        // The settings survive a failed attempt, but explicit disconnect clears
+        // them and invalidates queued callbacks for both transports.
+        guard settings != nil else { return }
+        close(resetSession: false)
         generation &+= 1
-        if retryUSB {
-            let delays: [Double] = [0.5, 1, 2, 4, 8]
-            let delay = delays[usbRetryAttempt]
-            usbRetryAttempt = min(usbRetryAttempt + 1, delays.count - 1)
-            let current = generation
-            let retry = DispatchWorkItem { [weak self] in
-                guard let self, self.generation == current, self.usbSessionWanted,
-                      self.mode == .usb, self.connection == nil, self.listener == nil else { return }
-                self.usbRetry = nil
-                self.listenUSB(generation: current)
-            }
-            usbRetry = retry
-            onStatus?("USB/Verbindung getrennt: \(message). Neuer USB-Versuch in \(delay) s …")
-            queue.asyncAfter(deadline: .now() + delay, execute: retry)
-        } else {
-            onStatus?("USB/Verbindung getrennt: \(message)")
+        let delays: [Double] = [0.5, 1, 2, 4, 8]
+        let delay = delays[retryAttempt]
+        retryAttempt = min(retryAttempt + 1, delays.count - 1)
+        let current = generation
+        let attempt = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == current else { return }
+            self.retry = nil
+            self.beginConnection()
         }
+        retry = attempt
+        onStatus?("\(mode.rawValue) getrennt: \(message). Neuer \(mode.rawValue)-Versuch in \(delay) s …")
+        queue.asyncAfter(deadline: .now() + delay, execute: attempt)
     }
-    private func close(resetSession: Bool = true) {
-        usbRetry?.cancel()
-        usbRetry = nil
+    private func close(resetSession: Bool = true, preservingDestination: Bool = false) {
+        retry?.cancel()
+        retry = nil
+        discoverySelection?.cancel()
+        discoverySelection = nil
         if resetSession {
-            usbSessionWanted = false
-            usbRetryAttempt = 0
+            if !preservingDestination { wifiEndpoint = nil }
+            retryAttempt = 0
             settings = nil
             bridgeState = nil
         }
@@ -369,6 +454,7 @@ final class IVCamTransport: @unchecked Sendable {
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+        desktopGreeted = false
         mediaStarted = false
         ready = false
         pending = 0
@@ -407,7 +493,9 @@ final class IVCamTransport: @unchecked Sendable {
     static func bridgeRequest(_ data: Data) throws -> BridgeRequest {
         let request = try JSONDecoder().decode(BridgeRequest.self, from: data)
         guard !request.id.isEmpty, request.id.utf8.count <= 80,
-              ["configure", "zoom"].contains(request.action) else { throw BridgeRequest.InvalidRequest.invalid }
+              ["configure", "zoom", "torch", "bitrate"].contains(request.action) else {
+            throw BridgeRequest.InvalidRequest.invalid
+        }
         return request
     }
 

@@ -9,7 +9,9 @@ enum USBRecoveryChecks {
         let port = blocker.port
         let transport = IVCamTransport(usbPort: port)
         let statuses = Observations<String>()
+        let controls = Observations<BridgeRequest>()
         transport.onStatus = { statuses.append($0) }
+        transport.onBridgeControl = { controls.append($0) }
         let state = Data("recovered-state".utf8)
         transport.connect(host: "", mode: .usb, width: 3840, height: 2160,
                           fps: 60, bitrate: 12_500_000, name: "Recovery check", bridgeState: state)
@@ -17,7 +19,15 @@ enum USBRecoveryChecks {
         blocker.stop()
         _ = statuses.wait { $0.contains("USB bereit") }
         let first = LoopbackPeer(port: port)
-        verifyNegotiation(first, state: state)
+        verifyNegotiation(first, state: state, bitrate: 12_500_000)
+
+        first.send(controlFrame(#"{"id":"pc-zoom","action":"zoom","zoom":2.5}"#)
+            + controlFrame(#"{"id":"pc-torch","action":"torch","torch":true}"#)
+            + controlFrame(#"{"id":"pc-bitrate","action":"bitrate","bitrate":8500000}"#))
+        _ = controls.wait { $0.id == "pc-zoom" && $0.zoom == 2.5 }
+        _ = controls.wait { $0.id == "pc-torch" && $0.torch == true }
+        _ = controls.wait { $0.id == "pc-bitrate" && $0.bitrate == 8_500_000 }
+        transport.updateBitrate(8_500_000)
 
         // A clean desktop EOF must release the old socket and preserve the
         // requested handshake/state for the next desktop, just like bind failure.
@@ -26,7 +36,7 @@ enum USBRecoveryChecks {
         _ = statuses.wait(after: beforeEOF) { $0.contains("Neuer USB-Versuch") }
         _ = statuses.wait(after: beforeEOF) { $0.contains("USB bereit") }
         let second = LoopbackPeer(port: port)
-        verifyNegotiation(second, state: state)
+        verifyNegotiation(second, state: state, bitrate: 8_500_000)
         let beforeStop = statuses.count
         transport.disconnect()
         second.stop()
@@ -46,21 +56,26 @@ enum USBRecoveryChecks {
         stopped.disconnect()
         occupied.stop()
         stoppedStatuses.expectQuiet(after: beforeCancellation, seconds: 1.2)
-        print("USB listener recovery checks passed (bind conflict, EOF, settings/state, explicit stop).")
+        print("USB control and listener recovery checks passed.")
     }
 
-    private static func verifyNegotiation(_ peer: LoopbackPeer, state: Data) {
+    private static func controlFrame(_ json: String) -> Data {
+        let request = IVCamTransport.packet(type: 0x88, timestamp: 0x30, payload: Data(json.utf8))
+        return IVCamTransport.usbFrame(type: 0x88, tag: 0x30, payload: request)
+    }
+
+    private static func verifyNegotiation(_ peer: LoopbackPeer, state: Data, bitrate: UInt32) {
         let request = WireFormatChecks.hex("8800000011000000000000000000000000000000")
         peer.send(IVCamTransport.usbFrame(type: 0x58, tag: 0, payload: request))
         let expected = IVCamTransport.handshake(width: 3840, height: 2160, fps: 60,
-                                              bitrate: 12_500_000, name: "Recovery check")
+                                              bitrate: bitrate, name: "Recovery check")
         _ = peer.payloads.wait { $0 == expected }
         let expectedState = IVCamTransport.packet(type: 0x10, timestamp: 0x00010003, payload: state)
         _ = peer.payloads.wait { $0 == expectedState }
     }
 }
 
-private final class Observations<Value>: @unchecked Sendable {
+final class Observations<Value>: @unchecked Sendable {
     private let condition = NSCondition()
     private var values: [Value] = []
     var count: Int { condition.lock(); defer { condition.unlock() }; return values.count }

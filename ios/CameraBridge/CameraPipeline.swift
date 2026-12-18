@@ -36,10 +36,12 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     var onCaptureProgress: (@Sendable (UInt64) -> Void)?
     var onNetworkStatus: (@Sendable (String) -> Void)?
     var onZoom: (@Sendable (Double, Double, Double) -> Void)?
+    var onTorch: (@Sendable (Bool, Bool) -> Void)?
     var onConfiguration: (@Sendable (CaptureResolution, Int, Int) -> Void)?
     private let transport = IVCamTransport()
     private let queue = DispatchQueue(label: "camera.bridge.capture")
     private var encoder: VTCompressionSession?
+    private var encoderGeneration: UInt64 = 0
     private var active = false
     private var generation: UInt64 = 0
     private var frames: UInt64 = 0
@@ -51,7 +53,8 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var requestedFPS = 30
     private var requestedBitrate = 3_000_000
     private var requestedHost = ""
-    private var requestedConnection = BridgeConnection.usb
+    // A nil transport keeps the local preview running without a network session.
+    private var requestedConnection: BridgeConnection?
     private var requestedFrontCamera = false
     private var currentWidth = 1280
     private var currentHeight = 720
@@ -65,6 +68,25 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var lastCaptureAt = ProcessInfo.processInfo.systemUptime
     private var lastEncodedAt = ProcessInfo.processInfo.systemUptime
     private var configurationRequestID: String?
+    private var torchObservations: [NSKeyValueObservation] = []
+    private var lastTorchState = TorchState()
+    private var pendingTorchRequest: (id: String, enabled: Bool)?
+    private static let supportedBitrates = 500_000...50_000_000
+
+    private struct TorchState: Equatable {
+        var enabled = false
+        var available = false
+    }
+
+    private var torchState: TorchState {
+        guard active, let device = captureDevice, device.hasTorch else { return TorchState() }
+        return TorchState(enabled: device.isTorchActive,
+                          available: device.isTorchModeSupported(.on) && device.isTorchAvailable)
+    }
+
+    private var streamingStatus: String {
+        "Kamera läuft: \(currentWidth) × \(currentHeight), \(requestedFPS) FPS, \(Double(requestedBitrate) / 1_000_000) Mbit/s Zielbitrate."
+    }
 
     func setBattery(percent: Int, charging: Bool) {
         queue.async { [self] in batteryStatus = UInt32(max(0, min(100, percent))) + (charging ? 100 : 0) }
@@ -76,9 +98,6 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         previewLayer.videoGravity = .resizeAspect
         previewLayer.session = session
         transport.onStatus = { [weak self] message in self?.onNetworkStatus?(message) }
-        transport.onControl = { [weak self] command, value in
-            self?.onNetworkStatus?("Desktop control \(command), value \(value) received (remote controls are not implemented).")
-        }
         transport.onBridgeControl = { [weak self] request in
             self?.queue.async { [weak self] in self?.handleBridgeRequest(request) }
         }
@@ -96,10 +115,38 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
-    func start(resolution: CaptureResolution, fps: Int, bitrate: Int = 3_000_000, zoom: Double = 1, host: String = "", mode: BridgeConnection = .usb, frontCamera: Bool = false, replaceCurrent: Bool = false, requestID: String? = nil) {
+    // Keep the destination independent of capture restarts and pending permission callbacks.
+    func setConnection(_ mode: BridgeConnection?, host: String = "") {
+        queue.async { [self] in
+            requestedHost = host
+            requestedConnection = mode
+            configurationRequestID = nil
+            pendingTorchRequest = nil
+            lastEncodedAt = ProcessInfo.processInfo.systemUptime
+            if active, encoder != nil, mode != nil {
+                connectTransport(preservingDestination: false)
+            } else {
+                transport.disconnect()
+                if active, mode == nil {
+                    tearDownEncoder()
+                    onStatus?("Kameravorschau läuft.", true)
+                }
+            }
+        }
+    }
+
+    private func connectTransport(preservingDestination: Bool) {
+        guard let mode = requestedConnection else { return }
+        transport.connect(host: requestedHost, mode: mode, width: UInt32(currentWidth), height: UInt32(currentHeight),
+            fps: UInt32(requestedFPS), bitrate: UInt32(requestedBitrate), name: "Camera Bridge",
+            bridgeState: bridgeManifest(requestID: configurationRequestID),
+            preservingDestination: preservingDestination)
+    }
+
+    func start(resolution: CaptureResolution, fps: Int, bitrate: Int = 3_000_000, zoom: Double = 1, frontCamera: Bool = false, replaceCurrent: Bool = false, requestID: String? = nil) {
         queue.async { [self] in
             guard !active || replaceCurrent else { return }
-            guard (500_000...50_000_000).contains(bitrate), (1...120).contains(fps) else {
+            guard Self.supportedBitrates.contains(bitrate), (1...120).contains(fps) else {
                 self.onStatus?("Ungültige Bildrate oder Bitrate (0,5–50 Mbit/s).", active)
                 return
             }
@@ -110,7 +157,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 turnOffTorch()
                 if session.isRunning { session.stopRunning() }
                 tearDownEncoder()
-                transport.disconnect()
+                transport.disconnect(preservingDestination: true)
             }
             generation &+= 1
             configurationRequestID = requestID
@@ -129,15 +176,15 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                         if let preview = self.previewLayer.connection, preview.isVideoOrientationSupported {
                             preview.videoOrientation = self.captureOrientation.videoOrientation
                         }
-                        self.applyZoom(zoom)
+                        var status = "Kamera gestartet – warte auf das erste Bild."
+                        do { try self.applyZoom(zoom) }
+                        catch { status = "Zoom konnte nicht geändert werden: \(error.localizedDescription)" }
                         self.frames = 0
                         self.bytes = 0
                         self.encodingFailed = false
                         self.capturedFrames = 0
                         self.requestedFPS = fps
                         self.requestedBitrate = bitrate
-                        self.requestedHost = host
-                        self.requestedConnection = mode
                         self.requestedFrontCamera = frontCamera
                         self.onConfiguration?(resolution, fps, bitrate)
                         self.onProgress?(0, 0)
@@ -146,8 +193,9 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                         self.lastCaptureAt = ProcessInfo.processInfo.systemUptime
                         self.lastEncodedAt = self.lastCaptureAt
                         self.session.startRunning()
+                        self.observeTorch()
                         self.startHealthWatchdog()
-                        self.onStatus?("Kamera gestartet – warte auf das erste Bild.", true)
+                        self.onStatus?(status, true)
                         self.queue.asyncAfter(deadline: .now() + 5) {
                             guard self.generation == requestGeneration, self.active,
                                   self.capturedFrames == 0 else { return }
@@ -166,6 +214,8 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     func stop() {
         queue.async { [self] in
             generation &+= 1 // Cancels a pending permission completion.
+            requestedConnection = nil
+            transport.disconnect()
             healthTimer?.cancel(); healthTimer = nil
             recoveryJob?.cancel(); recoveryJob = nil
             recoveryAttempts = 0
@@ -173,90 +223,204 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             turnOffTorch()
             if session.isRunning { session.stopRunning() }
             tearDownEncoder()
-            transport.disconnect()
             onStatus?("Gestoppt.", false)
-            onNetworkStatus?("Disconnected.")
         }
     }
 
     func setTorch(_ enabled: Bool) {
         queue.async { [self] in
-            guard active, let device = captureDevice, device.hasTorch,
-                  device.isTorchModeSupported(enabled ? .on : .off) else { return }
+            guard active else { return }
             do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                if enabled { try device.setTorchModeOn(level: min(0.5, AVCaptureDevice.maxAvailableTorchLevel)) }
-                else { device.torchMode = .off }
+                try applyTorch(enabled)
+                publishCurrentBridgeState()
             } catch { onStatus?("Kameralicht konnte nicht geändert werden: \(error.localizedDescription)", true) }
         }
+    }
+
+    private func applyTorch(_ enabled: Bool) throws {
+        guard let device = captureDevice, device.hasTorch,
+              device.isTorchModeSupported(enabled ? .on : .off) else {
+            throw BridgeError.message("Diese Kamera unterstützt kein Kameralicht.")
+        }
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        if enabled {
+            guard device.isTorchAvailable else {
+                throw BridgeError.message("Das Kameralicht ist vorübergehend nicht verfügbar.")
+            }
+            if !device.isTorchActive { try device.setTorchModeOn(level: 0.5) }
+        } else {
+            device.torchMode = .off
+        }
+        syncTorchState()
     }
 
     func setZoom(_ factor: Double) {
         queue.async { [self] in
             guard active else { return }
-            applyZoom(factor)
-            transport.publishBridgeState(bridgeManifest())
+            do {
+                try applyZoom(factor)
+                publishCurrentBridgeState()
+            } catch { onStatus?("Zoom konnte nicht geändert werden: \(error.localizedDescription)", true) }
         }
     }
 
-    private func applyZoom(_ factor: Double) {
-        guard factor.isFinite, let device = captureDevice else { return }
-        do {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-            let minimum = device.minAvailableVideoZoomFactor
-            let maximum = device.maxAvailableVideoZoomFactor
-            device.cancelVideoZoomRamp()
-            device.videoZoomFactor = min(maximum, max(minimum, CGFloat(factor)))
-            onZoom?(Double(device.videoZoomFactor), Double(minimum), Double(maximum))
-        } catch { onStatus?("Zoom konnte nicht geändert werden: \(error.localizedDescription)", active) }
+    private func applyZoom(_ factor: Double) throws {
+        guard factor.isFinite, let device = captureDevice else {
+            throw BridgeError.message("Ungültiger Zoomfaktor oder keine aktive Kamera.")
+        }
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        let minimum = device.minAvailableVideoZoomFactor
+        let maximum = device.maxAvailableVideoZoomFactor
+        device.cancelVideoZoomRamp()
+        device.videoZoomFactor = min(maximum, max(minimum, CGFloat(factor)))
+        onZoom?(Double(device.videoZoomFactor), Double(minimum), Double(maximum))
     }
 
     private func handleBridgeRequest(_ request: BridgeRequest) {
-        guard active else { return }
-        if request.action == "zoom" {
-            guard let factor = request.zoom, factor.isFinite, let device = captureDevice,
-                  factor >= Double(device.minAvailableVideoZoomFactor), factor <= Double(device.maxAvailableVideoZoomFactor) else {
-                transport.publishBridgeState(bridgeManifest(requestID: request.id, error: "Zoom außerhalb des Kamerabereichs.")); return
+        do {
+            guard active, requestedConnection != nil else { return }
+            switch request.action {
+            case "zoom":
+                guard let factor = request.zoom, let device = captureDevice,
+                      factor >= Double(device.minAvailableVideoZoomFactor),
+                      factor <= Double(device.maxAvailableVideoZoomFactor) else {
+                    throw BridgeError.message("Zoom außerhalb des Kamerabereichs.")
+                }
+                try applyZoom(factor)
+            case "torch":
+                pendingTorchRequest = nil
+                guard let enabled = request.torch else {
+                    throw BridgeError.message("Ungültige Einstellung für das Kameralicht.")
+                }
+                try applyTorch(enabled)
+                confirmTorchRequest(id: request.id, enabled: enabled)
+                return
+            case "bitrate":
+                guard let bitrate = request.bitrate, Self.supportedBitrates.contains(bitrate) else {
+                    throw BridgeError.message("Die Bitrate muss zwischen 0,5 und 50 Mbit/s liegen.")
+                }
+                try applyBitrate(bitrate)
+            case "configure":
+                guard let width = request.width, let height = request.height,
+                      let resolution = CaptureResolution.allCases.first(where: { Int($0.width) == width && Int($0.height) == height }),
+                      let fps = request.fps, Self.supportedFrameRates(resolution: resolution, frontCamera: requestedFrontCamera).contains(fps),
+                      let bitrate = request.bitrate, Self.supportedBitrates.contains(bitrate) else {
+                    throw BridgeError.message("Videoformat oder Bitrate wird von dieser Kamera nicht unterstützt.")
+                }
+                start(resolution: resolution, fps: fps, bitrate: bitrate,
+                    zoom: Double(captureDevice?.videoZoomFactor ?? 1), frontCamera: requestedFrontCamera,
+                    replaceCurrent: true, requestID: request.id)
+                return
+            default:
+                throw BridgeError.message("Unbekannte Kameraeinstellung.")
             }
-            applyZoom(factor)
             transport.publishBridgeState(bridgeManifest(requestID: request.id))
-            return
+        } catch {
+            transport.publishBridgeState(bridgeManifest(requestID: request.id, error: error.localizedDescription))
         }
-        guard let width = request.width, let height = request.height,
-              let resolution = CaptureResolution.allCases.first(where: { Int($0.width) == width && Int($0.height) == height }),
-              let fps = request.fps, Self.supportedFrameRates(resolution: resolution, frontCamera: requestedFrontCamera).contains(fps),
-              let bitrate = request.bitrate, (500_000...50_000_000).contains(bitrate) else {
-            transport.publishBridgeState(bridgeManifest(requestID: request.id, error: "Videoformat oder Bitrate wird von dieser Kamera nicht unterstützt.")); return
-        }
-        start(resolution: resolution, fps: fps, bitrate: bitrate,
-            zoom: Double(captureDevice?.videoZoomFactor ?? 1), host: requestedHost,
-            mode: requestedConnection, frontCamera: requestedFrontCamera, replaceCurrent: true, requestID: request.id)
     }
 
-    private func bridgeManifest(requestID: String? = nil, error: String? = nil) -> Data {
+    private func applyBitrate(_ bitrate: Int) throws {
+        guard let encoder else { throw BridgeError.message("Der Video-Encoder ist noch nicht bereit.") }
+        guard bitrate != requestedBitrate else { return }
+        let status = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate,
+                                          value: NSNumber(value: bitrate))
+        guard status == noErr else {
+            throw BridgeError.message("Die Bitrate konnte nicht geändert werden (Encoder-Fehler \(status)).")
+        }
+        requestedBitrate = bitrate
+        transport.updateBitrate(UInt32(bitrate))
+        onConfiguration?(requestedResolution, requestedFPS, requestedBitrate)
+        onStatus?(streamingStatus, true)
+    }
+
+    private func bridgeManifest(requestID: String? = nil, error: String? = nil, torch: TorchState? = nil) -> Data {
         let formats: [[String: Any]] = CaptureResolution.allCases.compactMap { resolution in
             let fps = Self.supportedFrameRates(resolution: resolution, frontCamera: requestedFrontCamera)
             guard !fps.isEmpty else { return nil }
             return ["width": Int(resolution.width), "height": Int(resolution.height), "fps": fps]
         }
+        let torch = torch ?? torchState
         var state: [String: Any] = ["protocol": "camera-bridge/1", "formats": formats,
             "width": currentWidth, "height": currentHeight, "fps": requestedFPS, "bitrate": requestedBitrate,
             "captureWidth": Int(requestedResolution.width), "captureHeight": Int(requestedResolution.height),
             "orientation": captureOrientation.rawValue,
             "zoom": Double(captureDevice?.videoZoomFactor ?? 1),
             "minimumZoom": Double(captureDevice?.minAvailableVideoZoomFactor ?? 1),
-            "maximumZoom": Double(captureDevice?.maxAvailableVideoZoomFactor ?? 1)]
+            "maximumZoom": Double(captureDevice?.maxAvailableVideoZoomFactor ?? 1),
+            "torchAvailable": torch.available, "torchEnabled": torch.enabled,
+            "supportsLiveBitrate": true]
         if let requestID { state["requestID"] = requestID }
         if let error { state["error"] = error }
         return (try? JSONSerialization.data(withJSONObject: state)) ?? Data()
     }
 
+    private func publishCurrentBridgeState(torch: TorchState? = nil) {
+        guard encoder != nil else { return }
+        transport.publishBridgeState(bridgeManifest(requestID: configurationRequestID, torch: torch))
+    }
+
     private func turnOffTorch() {
+        pendingTorchRequest = nil
+        torchObservations.removeAll()
+        defer { syncTorchState() }
         guard let device = captureDevice, device.hasTorch, device.isTorchModeSupported(.off) else { return }
         do { try device.lockForConfiguration(); device.torchMode = .off; device.unlockForConfiguration() }
         catch { /* Capture shutdown must still proceed if camera configuration is unavailable. */ }
+    }
+
+    private func observeTorch() {
+        guard let device = captureDevice, device.hasTorch else { return }
+        let current = generation
+        let didChange: (AVCaptureDevice, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] _, _ in
+            self?.queue.async { [weak self] in
+                guard let self, self.active, self.generation == current else { return }
+                self.syncTorchState(publish: true)
+            }
+        }
+        torchObservations = [
+            device.observe(\.isTorchActive, options: [.new], changeHandler: didChange),
+            device.observe(\.isTorchAvailable, options: [.new], changeHandler: didChange)
+        ]
+        syncTorchState()
+    }
+
+    private func syncTorchState(publish: Bool = false) {
+        let state = torchState
+        let changed = state != lastTorchState
+        if changed {
+            lastTorchState = state
+            onTorch?(state.enabled, state.available)
+        }
+        guard publish else { return }
+        if let request = pendingTorchRequest, request.enabled == state.enabled {
+            pendingTorchRequest = nil
+            transport.publishBridgeState(bridgeManifest(requestID: request.id, torch: state))
+        } else if changed {
+            publishCurrentBridgeState(torch: state)
+        }
+    }
+
+    private func confirmTorchRequest(id: String, enabled: Bool) {
+        let state = torchState
+        if state.enabled == enabled {
+            transport.publishBridgeState(bridgeManifest(requestID: id, torch: state))
+            return
+        }
+        // The camera mode can be configured before the LED reports its new state.
+        pendingTorchRequest = (id, enabled)
+        let current = generation
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.generation == current, self.pendingTorchRequest?.id == id,
+                  self.pendingTorchRequest?.enabled == enabled else { return }
+            self.pendingTorchRequest = nil
+            self.syncTorchState()
+            let state = self.torchState
+            let error = state.enabled == enabled ? nil : "Das Kameralicht hat den angeforderten Zustand nicht erreicht."
+            self.transport.publishBridgeState(self.bridgeManifest(requestID: id, error: error, torch: state))
+        }
     }
 
     private func configure(resolution: CaptureResolution, fps: Int, frontCamera: Bool) throws {
@@ -327,7 +491,8 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         capturedFrames &+= 1
         if capturedFrames == 1 || capturedFrames % 30 == 0 { onCaptureProgress?(capturedFrames) }
         // Preview is independent of encoding; configure from actual camera buffers.
-        guard !encodingFailed else { return }
+        if capturedFrames == 1, requestedConnection == nil { onStatus?("Kameravorschau läuft.", true) }
+        guard requestedConnection != nil, !encodingFailed else { return }
         let expected = captureOrientation.dimensions(width: Int(requestedResolution.width), height: Int(requestedResolution.height))
         guard CVPixelBufferGetWidth(pixelBuffer) == expected.width,
               CVPixelBufferGetHeight(pixelBuffer) == expected.height else { return }
@@ -338,11 +503,10 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 try createEncoder(width: width, height: height, fps: requestedFPS, bitrate: requestedBitrate)
                 currentWidth = Int(width)
                 currentHeight = Int(height)
-                transport.connect(host: requestedHost, mode: requestedConnection, width: UInt32(width), height: UInt32(height),
-                    fps: UInt32(requestedFPS), bitrate: UInt32(requestedBitrate), name: "Camera Bridge",
-                    bridgeState: bridgeManifest(requestID: configurationRequestID))
-                // Keep the configuration acknowledgment valid through rotation reconnects.
-                onStatus?("Kamera läuft: \(width) × \(height), \(requestedFPS) FPS, \(Double(requestedBitrate) / 1_000_000) Mbit/s Zielbitrate.", true)
+                // Explicit connection changes already cleared the old destination.
+                // Keep the selected PC through internal format changes and recovery.
+                connectTransport(preservingDestination: true)
+                onStatus?(streamingStatus, true)
             } catch {
                 encodingFailed = true
                 tearDownEncoder()
@@ -351,7 +515,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
         }
         guard let encoder else { return }
-        let currentGeneration = generation
+        let currentEncoder = encoderGeneration
         let result = VTCompressionSessionEncodeFrame(encoder, imageBuffer: pixelBuffer,
             presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
             duration: CMSampleBufferGetDuration(sampleBuffer), frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, encoded in
@@ -359,7 +523,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 let size = encoded.map { CMSampleBufferGetTotalSampleSize($0) } ?? 0
                 let frame = encoded.flatMap(Self.extractFrame)
                 self.queue.async {
-                    guard self.active, !self.encodingFailed, self.generation == currentGeneration else { return }
+                    guard self.active, !self.encodingFailed, self.encoderGeneration == currentEncoder else { return }
                     guard status == noErr else { self.failEncoding(status); return }
                     guard size > 0 else { return }
                     self.lastEncodedAt = ProcessInfo.processInfo.systemUptime
@@ -391,7 +555,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         timer.setEventHandler { [weak self] in
             guard let self, self.active, !self.session.isInterrupted, !self.encodingFailed else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            if now - self.lastCaptureAt > 8 || now - self.lastEncodedAt > 8 {
+            if now - self.lastCaptureAt > 8 || (self.requestedConnection != nil && now - self.lastEncodedAt > 8) {
                 self.scheduleRecovery("Kein neues Videobild", restartCapture: true)
             }
         }
@@ -416,8 +580,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.lastEncodedAt = ProcessInfo.processInfo.systemUptime
             if restartCapture {
                 self.start(resolution: self.requestedResolution, fps: self.requestedFPS, bitrate: self.requestedBitrate,
-                    zoom: Double(self.captureDevice?.videoZoomFactor ?? 1), host: self.requestedHost,
-                    mode: self.requestedConnection, frontCamera: self.requestedFrontCamera,
+                    zoom: Double(self.captureDevice?.videoZoomFactor ?? 1), frontCamera: self.requestedFrontCamera,
                     replaceCurrent: true, requestID: self.configurationRequestID)
             }
         }
@@ -427,6 +590,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func tearDownEncoder() {
+        encoderGeneration &+= 1
         if let encoder {
             // Live video discards old frames; waiting for a drain can stall rotation.
             VTCompressionSessionInvalidate(encoder)

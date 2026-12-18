@@ -16,15 +16,17 @@ final class CameraModel: ObservableObject {
     @Published var availableResolutions: [CaptureResolution] = [.hd720]
     @Published var availableFPS = [30]
     @Published var configuring = false
-    @Published var zoom = 1.0
+    @Published private(set) var zoom = 1.0
     @Published var minimumZoom = 1.0
     @Published var maximumZoom = 1.0
     @Published var frontCamera = false
-    @Published var torch = false
+    @Published private(set) var torch = false
+    @Published private(set) var torchAvailable = false
     @Published var status = "Bereit."
     @Published var running = false
     @Published var desktopHost = ""
-    @Published var connectionMode = BridgeConnection.usb
+    @Published private(set) var connectionMode = BridgeConnection.usb
+    @Published private(set) var wifiRequested = false
     @Published var networkStatus = "USB wird nach dem Kamerastart bereitgestellt."
     @Published var capturedFrames: UInt64 = 0
     @Published var encodedFrames: UInt64 = 0
@@ -32,6 +34,9 @@ final class CameraModel: ObservableObject {
     let pipeline = CameraPipeline()
     init() {
         let saved = UserDefaults.standard
+        connectionMode = saved.string(forKey: "connectionMode").flatMap(BridgeConnection.init(rawValue:)) ?? .usb
+        desktopHost = saved.string(forKey: "desktopHost") ?? ""
+        if connectionMode == .wifi { networkStatus = "WLAN ist getrennt." }
         resolution = saved.string(forKey: "captureResolution").flatMap(CaptureResolution.init(rawValue:)) ?? .hd720
         fps = saved.object(forKey: "captureFPS") == nil ? 30 : saved.integer(forKey: "captureFPS")
         let bitrate = saved.object(forKey: "captureBitrateMbps") == nil ? 3.0 : saved.double(forKey: "captureBitrateMbps")
@@ -51,7 +56,12 @@ final class CameraModel: ObservableObject {
                 self?.status = message
                 self?.running = active
                 self?.configuring = false
-                if !active { self?.torch = false }
+                if !active {
+                    self?.wifiRequested = false
+                    self?.networkStatus = "Verbindung getrennt."
+                    self?.torch = false
+                    self?.torchAvailable = false
+                }
             }
         }
         pipeline.onProgress = { [weak self] frames, bytes in
@@ -64,13 +74,23 @@ final class CameraModel: ObservableObject {
             Task { @MainActor [weak self] in self?.capturedFrames = frames }
         }
         pipeline.onNetworkStatus = { [weak self] message in
-            Task { @MainActor [weak self] in self?.networkStatus = message }
+            Task { @MainActor [weak self] in
+                guard let self, self.running, self.transmissionRequested else { return }
+                self.networkStatus = message
+            }
         }
         pipeline.onZoom = { [weak self] factor, minimum, maximum in
             Task { @MainActor [weak self] in
                 self?.minimumZoom = minimum
                 self?.maximumZoom = maximum
                 self?.zoom = factor
+                UserDefaults.standard.set(factor, forKey: "captureZoom")
+            }
+        }
+        pipeline.onTorch = { [weak self] enabled, available in
+            Task { @MainActor [weak self] in
+                self?.torch = enabled
+                self?.torchAvailable = available
             }
         }
         pipeline.onConfiguration = { [weak self] resolution, fps, bitrate in
@@ -113,6 +133,45 @@ final class CameraModel: ObservableObject {
         availableFPS = CameraPipeline.supportedFrameRates(resolution: resolution, frontCamera: frontCamera)
         if !availableFPS.contains(fps) { fps = availableFPS.contains(30) ? 30 : availableFPS.first ?? 30 }
     }
+    var transmissionRequested: Bool { connectionMode == .usb || wifiRequested }
+    var pcAddress: String { desktopHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var validPCAddress: Bool { pcAddress.isEmpty || IVCamTransport.isValidPCAddress(pcAddress) }
+
+    func selectConnection(_ mode: BridgeConnection) {
+        guard connectionMode != mode, !configuring else { return }
+        connectionMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "connectionMode")
+        wifiRequested = false
+        if running { updateConnection() }
+        else { networkStatus = "Verbindung getrennt." }
+    }
+
+    func toggleWiFi() {
+        guard connectionMode == .wifi, !configuring else { return }
+        if !wifiRequested {
+            guard validPCAddress, !availableFPS.isEmpty else { return }
+            desktopHost = pcAddress
+            UserDefaults.standard.set(desktopHost, forKey: "desktopHost")
+        }
+        wifiRequested.toggle()
+        if running { updateConnection() }
+        else if wifiRequested { start() }
+    }
+
+    private func updateConnection() {
+        if connectionMode == .usb {
+            networkStatus = "USB wird vorbereitet …"
+            pipeline.setConnection(.usb)
+        } else if wifiRequested {
+            networkStatus = pcAddress.isEmpty ? "Suche PC im WLAN …" : "Verbinde mit \(pcAddress) …"
+            pipeline.setConnection(.wifi, host: pcAddress)
+        } else {
+            // Wi-Fi requires a fresh tap after launch, stop, or backgrounding.
+            networkStatus = "WLAN ist getrennt."
+            pipeline.setConnection(nil)
+        }
+    }
+
     func start(replaceCurrent: Bool = false) {
         refreshFormats()
         guard !availableFPS.isEmpty else { status = "Die gewählte Kamera bietet kein unterstütztes Videoformat an."; return }
@@ -122,19 +181,17 @@ final class CameraModel: ObservableObject {
         saved.set(bitrateMbps, forKey: "captureBitrateMbps")
         configuring = true
         running = true // Locks configuration while permission/configuration is pending.
+        if !replaceCurrent { updateConnection() }
         status = "Kamerazugriff wird angefragt…"
         let device = UIDevice.current
         pipeline.setBattery(percent: Int(max(0, device.batteryLevel) * 100),
             charging: device.batteryState == .charging || device.batteryState == .full)
         torch = false
-        pipeline.start(resolution: resolution, fps: fps, bitrate: Int((bitrateMbps * 1_000_000).rounded()), zoom: zoom, host: desktopHost.trimmingCharacters(in: .whitespacesAndNewlines), mode: connectionMode, frontCamera: frontCamera, replaceCurrent: replaceCurrent)
+        pipeline.start(resolution: resolution, fps: fps, bitrate: Int((bitrateMbps * 1_000_000).rounded()), zoom: zoom, frontCamera: frontCamera, replaceCurrent: replaceCurrent)
     }
-    func stop() { torch = false; pipeline.stop() }
+    func stop() { wifiRequested = false; torch = false; pipeline.stop() }
     func setTorch(_ enabled: Bool) { pipeline.setTorch(enabled) }
-    func setZoom(_ factor: Double) {
-        UserDefaults.standard.set(factor, forKey: "captureZoom")
-        pipeline.setZoom(factor)
-    }
+    func setZoom(_ factor: Double) { pipeline.setZoom(factor) }
 }
 struct ContentView: View {
     @StateObject private var model = CameraModel()
@@ -145,6 +202,7 @@ struct ContentView: View {
     @State private var standby = false
     @State private var brightness: CGFloat?
     @State private var lastActivity = Date()
+    @FocusState private var editingAddress: Bool
     var body: some View {
         ScrollViewReader { proxy in
             GeometryReader { geometry in
@@ -193,7 +251,7 @@ struct ContentView: View {
             if automaticStart && !model.running { model.start() }
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { break }
-                if automaticBlackScreen && model.running && !model.configuring && scenePhase == .active && Date().timeIntervalSince(lastActivity) >= 30 { sleepScreen() }
+                if automaticBlackScreen && model.running && model.transmissionRequested && !model.configuring && scenePhase == .active && Date().timeIntervalSince(lastActivity) >= 30 { sleepScreen() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in
@@ -243,7 +301,7 @@ struct ContentView: View {
         BridgeCard("Start & Bildschirm", symbol: "power") {
             BridgeChoice("Kamerastart", selection: $automaticStart,
                          options: [("Automatisch", true), ("Manuell", false)])
-            hint("Automatisch: beim Öffnen und beim Anschließen. App geöffnet lassen.")
+            if automaticStart { hint("Die Kamera startet beim Öffnen und beim Anschließen. WLAN separat verbinden.") }
             Toggle("Nach 30 Sekunden abdunkeln", isOn: $automaticBlackScreen).tint(BridgeBrand.primary)
             Button("Bildschirm abdunkeln") { sleepScreen() }
                 .buttonStyle(BridgeButtonStyle(primary: false)).disabled(!model.running)
@@ -281,25 +339,49 @@ struct ContentView: View {
                 .accessibilityLabel("Kameravorschau")
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.status).font(.subheadline.weight(.medium))
-                Text(model.networkStatus).font(.caption)
-                    .foregroundColor(BridgeBrand.secondary)
+                if !model.wifiRequested { hint(model.networkStatus) }
             }
             .fixedSize(horizontal: false, vertical: true)
         }
     }
     private var connectionCard: some View {
-        BridgeCard("Verbindung", symbol: "cable.connector") {
-            BridgeChoice("Verbindung", selection: $model.connectionMode,
+        BridgeCard("Verbindung", symbol: model.connectionMode == .wifi ? "wifi" : "cable.connector") {
+            BridgeChoice("Verbindung", selection: Binding(get: { model.connectionMode }, set: { model.selectConnection($0) }),
                          options: BridgeConnection.allCases.map { ($0.rawValue, $0) })
-                .disabled(model.running)
+                .disabled(model.configuring)
             if model.connectionMode == .usb {
                 hint("USB verbinden und dem Computer vertrauen.")
             } else {
-                TextField("PC-Adresse (leer = automatisch suchen)", text: $model.desktopHost)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .padding(10).background(BridgeBrand.background)
-                    .clipShape(RoundedRectangle(cornerRadius: 8)).disabled(model.running)
+                wifiControls
             }
+        }
+    }
+    @ViewBuilder private var wifiControls: some View {
+        if model.wifiRequested {
+            hint(model.networkStatus)
+            Button("WLAN trennen") { model.toggleWiFi() }
+                .buttonStyle(BridgeButtonStyle(primary: false, fillsWidth: true))
+                .disabled(model.configuring)
+        } else {
+            hint("Am PC „iPhone WLAN“ wählen. Beide Geräte müssen im selben Netz sein. „Lokales Netzwerk“ auf dem iPhone erlauben.")
+            TextField("PC-IP (leer für automatische Suche)", text: $model.desktopHost)
+                .keyboardType(.numbersAndPunctuation)
+                .textInputAutocapitalization(.never).disableAutocorrection(true)
+                .focused($editingAddress)
+                .submitLabel(.done).onSubmit { editingAddress = false }
+                .padding(10).background(BridgeBrand.background)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityLabel("IPv4-Adresse des PCs, leer für automatische Suche")
+            if !model.validPCAddress {
+                hint("Die IPv4-Adresse vom PC ohne Port eingeben, z. B. 192.168.1.23.")
+            }
+            hint("Video wird unverschlüsselt übertragen. Nur in vertrauten Netzen verbinden.")
+            Button(model.pcAddress.isEmpty ? "PC suchen und verbinden" : "Mit PC verbinden") {
+                editingAddress = false
+                model.toggleWiFi()
+            }
+            .buttonStyle(BridgeButtonStyle(primary: true, fillsWidth: true))
+            .disabled(model.configuring || !model.validPCAddress || model.availableFPS.isEmpty)
         }
     }
     private var videoCard: some View {
@@ -369,19 +451,18 @@ struct ContentView: View {
             HStack {
                 Text("\(model.zoom, specifier: "%.1f")×").font(.title3.weight(.medium)).monospacedDigit()
                 Spacer()
-                Button("1×") { model.zoom = min(model.maximumZoom, max(model.minimumZoom, 1)) }
+                Button("1×") { model.setZoom(1) }
                     .buttonStyle(BridgeButtonStyle(primary: false))
             }
             Slider(value: Binding(
                 get: { log2(max(model.minimumZoom, min(model.maximumZoom, model.zoom))) },
-                set: { model.zoom = pow(2, $0) }
+                set: { model.setZoom(pow(2, $0)) }
             ), in: log2(max(0.01, model.minimumZoom))...log2(max(model.minimumZoom + 0.001, model.maximumZoom)))
                 .frame(minHeight: 44)
                 .accessibilityLabel("Kamerazoom")
                 .accessibilityValue("\(model.zoom, specifier: "%.1f")fach")
         }
         .disabled(!model.running || model.configuring || model.maximumZoom <= model.minimumZoom)
-        .onChange(of: model.zoom) { model.setZoom($0) }
     }
     private var cameraCard: some View {
         BridgeCard("Kamera & Licht", symbol: "camera") {
@@ -389,10 +470,9 @@ struct ContentView: View {
                          options: [("Rückkamera", false), ("Frontkamera", true)])
                 .disabled(model.running)
                 .onChange(of: model.frontCamera) { _ in model.refreshFormats() }
-            Toggle("Licht", isOn: $model.torch)
+            Toggle("Licht", isOn: Binding(get: { model.torch }, set: { model.setTorch($0) }))
                 .tint(BridgeBrand.primary)
-                .disabled(!model.running || model.frontCamera)
-                .onChange(of: model.torch) { model.setTorch($0) }
+                .disabled(!model.running || model.configuring || !model.torchAvailable)
         }
     }
     private var diagnosticsCard: some View {

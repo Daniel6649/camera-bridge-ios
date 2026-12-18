@@ -33,8 +33,12 @@ struct WireFormatChecks {
             precondition(request.id == "pc-1" && request.width == 1920 && request.fps == 60 && request.bitrate == 8_500_000)
             let zoom = try IVCamTransport.bridgeRequest(Data(#"{"id":"pc-2","action":"zoom","zoom":2.5}"#.utf8))
             precondition(zoom.zoom == 2.5)
+            let torch = try IVCamTransport.bridgeRequest(Data(#"{"id":"pc-3","action":"torch","torch":false}"#.utf8))
+            precondition(torch.action == "torch" && torch.torch == false)
+            let bitrate = try IVCamTransport.bridgeRequest(Data(#"{"id":"pc-4","action":"bitrate","bitrate":8500000}"#.utf8))
+            precondition(bitrate.action == "bitrate" && bitrate.bitrate == 8_500_000)
             do {
-                _ = try IVCamTransport.bridgeRequest(Data(#"{"id":"pc-3","action":"unknown"}"#.utf8))
+                _ = try IVCamTransport.bridgeRequest(Data(#"{"id":"pc-5","action":"unknown"}"#.utf8))
                 preconditionFailure("Unknown control action accepted")
             } catch BridgeRequest.InvalidRequest.invalid { }
         } catch { preconditionFailure("Desktop command decode failed: \(error)") }
@@ -77,6 +81,7 @@ struct WireFormatChecks {
             } catch USBFrameDecoder.DecodeError.oversized { }
         } catch { preconditionFailure("USB decoder failed: \(error)") }
         USBRecoveryChecks.run()
+        WiFiChecks.run()
         print("Wire-format golden checks passed. This does not verify desktop video interoperability.")
     }
 
